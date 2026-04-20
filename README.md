@@ -19,7 +19,7 @@ hermes-skills-ecosystem/
 
 ## 🧠 遗忘曲线技能记忆
 
-基于艾宾浩斯遗忘曲线原理，自动管理 skills 的活跃状态。
+基于艾宾浩斯遗忘曲线原理，自动管理 skills 的活跃状态。**删除操作采用审批制，不再自动删除。**
 
 ### 核心参数
 
@@ -28,15 +28,27 @@ hermes-skills-ecosystem/
 | 初始强度 | 19 | 新技能默认强度（低于折叠阈值，直接进入折叠模式） |
 | 衰减率 | 0.15/天 | 每天衰减约15% |
 | 折叠阈值 | 20 | 强度 ≥ 20 为活跃；12 ≤ 强度 < 20 为折叠 |
-| 删除阈值 | 12 | 强度 < 12 自动从磁盘删除技能 |
+| 删除阈值 | 12 | 强度 < 12 标记待审批删除 |
 | 强化增量 | +10 | 每次使用技能增加的强度 |
 
-### 状态转换
+### 三态说明
+
+| 状态 | 强度范围 | 说明 |
+|------|---------|------|
+| 活跃（active） | ≥ 20 | 正常使用，在列表中完整显示 |
+| 折叠（folded） | 12~20 | 低于折叠阈值，在列表中折叠显示 |
+| 待删除（pending） | < 12 | 标记待审批，等待用户确认后删除 |
+
+### 遗忘判定与审批流程
 
 ```
-强度 100 (活跃) ──衰减至<20──→ 折叠(12~20) ──衰减至<12──→ 删除
-    ↑                                              │
-    └────────────── 每次使用 +10 ──────────────────┘
+强度 ≥ 20              → 活跃（正常显示）
+12 ≤ 强度 < 20         → 折叠（折叠显示）
+强度 < 12              → 待审批删除（不再自动删除）
+                          ↓
+              用户收到通知，可选择：
+                • --approve <skill>  → 确认删除
+                • --cancel <skill>  → 取消删除，强度恢复为 19
 ```
 
 ### 衰减公式
@@ -67,11 +79,20 @@ python3 forgetting-curve/scripts/skill_memory.py --init
 
 # 只列出折叠状态的技能
 python3 forgetting-curve/scripts/skill_memory.py --list-folded
+
+# 查看待删除技能列表
+python3 forgetting-curve/scripts/skill_memory.py --pending
+
+# 审批删除（批准后删除技能目录）
+python3 forgetting-curve/scripts/skill_memory.py --approve <skill_name>
+
+# 取消删除（恢复强度到默认值 19）
+python3 forgetting-curve/scripts/skill_memory.py --cancel <skill_name>
 ```
 
 ### Cron 配置
 
-每日凌晨自动衰减：
+每日凌晨自动衰减，有待删除技能时自动通知用户：
 
 ```bash
 0 0 * * * /home/reload/.hermes/skills/productivity/forgetting-curve/scripts/skill_memory_cron.sh
@@ -92,7 +113,7 @@ python3 forgetting-curve/scripts/skill_memory.py --list-folded
 
 - 强度 ≥ 20 的技能为 **活跃（Hot）**
 - 强度 < 20 的技能为 **折叠（Cold）**
-- 强度 < 12 的技能被自动删除
+- 强度 < 12 的技能处于待审批删除状态
 
 由 `skills_usage_stats.py` 的 `compute_hot_skills()` 函数自动计算。
 
@@ -114,14 +135,18 @@ tiered-skills-index
 
 ## 📝 更新日志
 
-### 2026-04-20
+### 2026-04-20（本次）
+- **删除改为审批制**：强度低于 12 不再自动删除，改为标记 `pending_deletion`，等待用户 `--approve` 确认后才删除
+- 新增 `--pending`、`--approve`、`--cancel` 三个命令
+- 取消删除时强度恢复为默认值 19
+- Cron 脚本在有待删除技能时自动发送通知
+
+### 2026-04-20（早期）
 - 重构阈值体系：新增折叠状态（12~20）和删除阈值（<12）
 - 折叠阈值从 5 调整为 20
 - 强化增量从 +30 调整为 +10
 - 新技能默认强度从 100 调整为 19（直接进入折叠模式）
 - 活跃技能（hot skills）保持强度 100，非活跃技能设为 19
-
-### 2026-04-20（早期）
 - 将 Hot Skills 判断标准从「计数法」改为「遗忘曲线强度」
 - `skills_usage_stats.py` 重写 `compute_hot_skills()` 函数
 

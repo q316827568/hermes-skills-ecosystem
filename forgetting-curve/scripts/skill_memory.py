@@ -122,16 +122,16 @@ def reinforce_skill(memory: dict, skill_name: str) -> dict:
 
 
 def apply_decay(memory: dict) -> dict:
-    """对所有技能应用衰减"""
+    """对所有技能应用衰减（不再自动删除，改为标记待审批）"""
     now = datetime.now()
     last_decay = datetime.fromisoformat(memory.get("last_decay", now.isoformat()))
     days_elapsed = (now - last_decay).total_seconds() / 86400
     
     if days_elapsed < 0.01:  # 不到15分钟不重复衰减
-        return {"message": "距离上次衰减不足15分钟，跳过", "skills_updated": 0, "deleted": []}
+        return {"message": "距离上次衰减不足15分钟，跳过", "skills_updated": 0, "pending_deletion": []}
     
     updated = 0
-    deleted = []
+    pending_deletion = []
     for skill_name in list(memory["skills"].keys()):
         data = memory["skills"][skill_name]
         # 计算从上次衰减到现在的衰减
@@ -144,14 +144,17 @@ def apply_decay(memory: dict) -> dict:
         new_strength = current_strength * math.exp(-DECAY_RATE * extra_decay_days)
         memory["skills"][skill_name]["strength"] = max(0, new_strength)
         
-        # 低于删除阈值则删除技能目录
+        # 低于删除阈值：不再自动删除，改为标记为待审批删除
         if new_strength < DELETE_THRESHOLD:
-            skill_path = SKILLS_DIR / skill_name.replace("/", os.sep)
-            if skill_path.exists():
-                shutil.rmtree(skill_path)
-                logger.info(f"已删除遗忘技能: {skill_name}")
-            del memory["skills"][skill_name]
-            deleted.append(skill_name)
+            memory["skills"][skill_name]["pending_deletion"] = True
+            memory["skills"][skill_name]["pending_since"] = now.isoformat()
+            pending_deletion.append({
+                "name": skill_name,
+                "strength": round(new_strength, 1),
+                "last_used": data.get("last_used"),
+                "times_used": data.get("times_used", 0)
+            })
+            logger.info(f"标记待审批删除: {skill_name} (强度 {new_strength:.1f})")
         else:
             updated += 1
     
@@ -161,9 +164,64 @@ def apply_decay(memory: dict) -> dict:
     return {
         "message": f"衰减完成（{days_elapsed:.2f}天）",
         "skills_updated": updated,
-        "deleted": deleted,
+        "pending_deletion": pending_deletion,
         "next_decay_after_hours": 24
     }
+
+
+def approve_delete(memory: dict, skill_name: str) -> dict:
+    """审批删除技能（用户批准后执行）"""
+    if skill_name not in memory["skills"]:
+        return {"success": False, "message": f"技能 {skill_name} 不在记忆中"}
+    
+    data = memory["skills"][skill_name]
+    if not data.get("pending_deletion"):
+        return {"success": False, "message": f"技能 {skill_name} 不在待删除状态"}
+    
+    skill_path = SKILLS_DIR / skill_name.replace("/", os.sep)
+    if skill_path.exists():
+        shutil.rmtree(skill_path)
+        logger.info(f"已删除遗忘技能: {skill_name}")
+    
+    del memory["skills"][skill_name]
+    save_memory(memory)
+    
+    return {"success": True, "message": f"已删除技能: {skill_name}"}
+
+
+def cancel_deletion(memory: dict, skill_name: str) -> dict:
+    """取消删除，将技能强度恢复为默认值（用户拒绝删除时调用）"""
+    if skill_name not in memory["skills"]:
+        return {"success": False, "message": f"技能 {skill_name} 不在记忆中"}
+    
+    data = memory["skills"][skill_name]
+    data["strength"] = INITIAL_STRENGTH
+    data["pending_deletion"] = False
+    data["pending_since"] = None
+    data["last_used"] = datetime.now().isoformat()
+    save_memory(memory)
+    
+    new_status = get_skill_status(memory, skill_name)
+    return {
+        "success": True,
+        "message": f"已取消删除，{skill_name} 强度恢复为 {new_status['strength']}",
+        "new_status": new_status
+    }
+
+
+def list_pending_deletions(memory: dict) -> list:
+    """列出所有待删除技能"""
+    pending = []
+    for skill_name, data in memory["skills"].items():
+        if data.get("pending_deletion"):
+            pending.append({
+                "name": skill_name,
+                "strength": round(data.get("strength", 0), 1),
+                "pending_since": data.get("pending_since"),
+                "times_used": data.get("times_used", 0),
+                "last_used": data.get("last_used")
+            })
+    return pending
 
 
 def init_skills(memory: dict) -> dict:
@@ -286,8 +344,33 @@ def main():
         result = apply_decay(memory)
         print(f"✅ {result['message']}")
         print(f"   更新技能数: {result['skills_updated']}")
-        if result['deleted']:
-            print(f"   已删除: {', '.join(result['deleted'])}")
+        if result['pending_deletion']:
+            print(f"\n⚠️ 以下技能已遗忘，等待审批删除:")
+            for s in result['pending_deletion']:
+                print(f"   - {s['name']} (强度 {s['strength']}, 使用{s['times_used']}次)")
+            print(f"\n审批命令:")
+            print(f"   python3 ...skill_memory.py --approve <skill_name>   # 确认删除")
+            print(f"   python3 ...skill_memory.py --cancel <skill_name>    # 取消删除，恢复强度")
+            print(f"   python3 ...skill_memory.py --pending                # 查看待删除列表")
+    
+    elif cmd == "--pending":
+        pending = list_pending_deletions(memory)
+        if not pending:
+            print("没有待删除的技能")
+        else:
+            print(f"\n待删除技能 ({len(pending)}):")
+            for s in pending:
+                print(f"  {s['name']} (强度 {s['strength']}, 待批于 {s['pending_since']}, 使用{s['times_used']}次)")
+    
+    elif cmd == "--approve" and len(sys.argv) >= 3:
+        name = sys.argv[2]
+        result = approve_delete(memory, name)
+        print(f"{'✅' if result['success'] else '❌'} {result['message']}")
+    
+    elif cmd == "--cancel" and len(sys.argv) >= 3:
+        name = sys.argv[2]
+        result = cancel_deletion(memory, name)
+        print(f"{'✅' if result['success'] else '❌'} {result['message']}")
     
     elif cmd == "--init":
         result = init_skills(memory)
