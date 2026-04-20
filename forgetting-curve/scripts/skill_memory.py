@@ -10,15 +10,20 @@ import os
 import sys
 import time
 import math
+import shutil
+import logging
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Optional
 
+logger = logging.getLogger(__name__)
+
 # 核心参数
-INITIAL_STRENGTH = 100      # 初始强度
+INITIAL_STRENGTH = 19       # 新技能默认强度
 DECAY_RATE = 0.15           # 每天衰减率（约15%）
-FORGET_THRESHOLD = 5        # 遗忘阈值
-REINFORCEMENT_BOOST = 30   # 每次使用强化的增量
+FOLD_THRESHOLD = 20         # 折叠阈值（强度 < 20 进入折叠模式）
+DELETE_THRESHOLD = 12       # 删除阈值（强度 < 12 删除技能）
+REINFORCEMENT_BOOST = 10   # 每次使用强化的增量
 MEMORY_FILE = Path.home() / ".hermes" / "skills" / "skill_memory.json"
 SKILLS_DIR = Path.home() / ".hermes" / "skills"
 
@@ -74,7 +79,12 @@ def get_skill_status(memory: dict, skill_name: str) -> dict:
     
     current_strength = calculate_strength(last_used, strength)
     
-    status = "active" if current_strength >= FORGET_THRESHOLD else "forgotten"
+    if current_strength < DELETE_THRESHOLD:
+        status = "deleted"
+    elif current_strength < FOLD_THRESHOLD:
+        status = "folded"
+    else:
+        status = "active"
     
     return {
         "name": skill_name,
@@ -83,7 +93,8 @@ def get_skill_status(memory: dict, skill_name: str) -> dict:
         "status": status,
         "times_used": skill_data.get("times_used", 0),
         "decay_rate": DECAY_RATE,
-        "threshold": FORGET_THRESHOLD
+        "fold_threshold": FOLD_THRESHOLD,
+        "delete_threshold": DELETE_THRESHOLD
     }
 
 
@@ -91,7 +102,7 @@ def reinforce_skill(memory: dict, skill_name: str) -> dict:
     """强化技能（使用后调用）"""
     if skill_name not in memory["skills"]:
         memory["skills"][skill_name] = {
-            "strength": INITIAL_STRENGTH,
+            "strength": INITIAL_STRENGTH,  # 新技能默认19
             "last_used": datetime.now().isoformat(),
             "times_used": 1,
             "created": datetime.now().isoformat()
@@ -117,10 +128,12 @@ def apply_decay(memory: dict) -> dict:
     days_elapsed = (now - last_decay).total_seconds() / 86400
     
     if days_elapsed < 0.01:  # 不到15分钟不重复衰减
-        return {"message": "距离上次衰减不足15分钟，跳过", "skills_updated": 0}
+        return {"message": "距离上次衰减不足15分钟，跳过", "skills_updated": 0, "deleted": []}
     
     updated = 0
-    for skill_name, data in memory["skills"].items():
+    deleted = []
+    for skill_name in list(memory["skills"].keys()):
+        data = memory["skills"][skill_name]
         # 计算从上次衰减到现在的衰减
         current_strength = calculate_strength(
             data.get("last_used", data.get("created", now.isoformat())),
@@ -130,7 +143,17 @@ def apply_decay(memory: dict) -> dict:
         extra_decay_days = min(days_elapsed, 1.0)  # 最多按1天算
         new_strength = current_strength * math.exp(-DECAY_RATE * extra_decay_days)
         memory["skills"][skill_name]["strength"] = max(0, new_strength)
-        updated += 1
+        
+        # 低于删除阈值则删除技能目录
+        if new_strength < DELETE_THRESHOLD:
+            skill_path = SKILLS_DIR / skill_name.replace("/", os.sep)
+            if skill_path.exists():
+                shutil.rmtree(skill_path)
+                logger.info(f"已删除遗忘技能: {skill_name}")
+            del memory["skills"][skill_name]
+            deleted.append(skill_name)
+        else:
+            updated += 1
     
     memory["last_decay"] = now.isoformat()
     save_memory(memory)
@@ -138,6 +161,7 @@ def apply_decay(memory: dict) -> dict:
     return {
         "message": f"衰减完成（{days_elapsed:.2f}天）",
         "skills_updated": updated,
+        "deleted": deleted,
         "next_decay_after_hours": 24
     }
 
@@ -150,8 +174,8 @@ def init_skills(memory: dict) -> dict:
     for skill_name in all_skills:
         if skill_name not in memory["skills"]:
             memory["skills"][skill_name] = {
-                "strength": INITIAL_STRENGTH,
-                "last_used": None,  # 新技能未使用过
+                "strength": INITIAL_STRENGTH,  # 新技能默认19
+                "last_used": None,
                 "times_used": 0,
                 "created": datetime.now().isoformat()
             }
@@ -179,14 +203,14 @@ def list_skills(memory: dict, filter_status: Optional[str] = None) -> dict:
     statuses.sort(key=lambda x: x["strength"], reverse=True)
     
     active = [s for s in statuses if s["status"] == "active"]
-    forgotten = [s for s in statuses if s["status"] == "forgotten"]
+    folded = [s for s in statuses if s["status"] == "folded"]
     
     return {
         "total": len(all_skills),
         "active_count": len(active),
-        "forgotten_count": len(forgotten),
+        "folded_count": len(folded),
         "active": active,
-        "forgotten": forgotten
+        "folded": folded
     }
 
 
@@ -209,17 +233,17 @@ def main():
     if cmd == "--list":
         result = list_skills(memory)
         print(f"\n{'='*60}")
-        print(f"技能记忆状态 ({result['active_count']} 活跃 / {result['forgotten_count']} 已遗忘)")
+        print(f"技能记忆状态 ({result['active_count']} 活跃 / {result['folded_count']} 折叠)")
         print(f"{'='*60}")
-        print(f"\n【活跃技能】(强度 >= {FORGET_THRESHOLD})")
+        print(f"\n【活跃技能】(强度 >= {FOLD_THRESHOLD})")
         print("-" * 60)
         for s in result["active"]:
             print(f"  {s['strength']:5.1f}  {s['name']:<40} (使用{s['times_used']}次)")
         
-        if result["forgotten"]:
-            print(f"\n【已遗忘技能】(强度 < {FORGET_THRESHOLD})")
+        if result["folded"]:
+            print(f"\n【折叠技能】({FOLD_THRESHOLD} > 强度 >= {DELETE_THRESHOLD})")
             print("-" * 60)
-            for s in result["forgotten"]:
+            for s in result["folded"]:
                 print(f"  {s['strength']:5.1f}  {s['name']:<40} (使用{s['times_used']}次)")
         print()
     
@@ -229,10 +253,10 @@ def main():
         for s in result["active"]:
             print(f"  {s['strength']:5.1f}  {s['name']}")
     
-    elif cmd == "--list-forgotten":
-        result = list_skills(memory, "forgotten")
-        print(f"已遗忘技能 ({result['forgotten_count']}):")
-        for s in result["forgotten"]:
+    elif cmd == "--list-folded":
+        result = list_skills(memory, "folded")
+        print(f"折叠技能 ({result['folded_count']}):")
+        for s in result["folded"]:
             print(f"  {s['strength']:5.1f}  {s['name']}")
     
     elif cmd == "--view" and len(sys.argv) >= 3:
@@ -244,10 +268,12 @@ def main():
         print(f"  使用次数: {status['times_used']}")
         print(f"  最后使用: {status['last_used'] or '从未使用'}")
         print(f"  衰减率: {status['decay_rate']}/天")
-        print(f"  遗忘阈值: {status['threshold']}")
-        # 显示遗忘日期
-        if status['status'] == 'forgotten':
-            print(f"  ⚠️ 此技能已遗忘，低于阈值 {status['threshold']}")
+        print(f"  折叠阈值: {status['fold_threshold']}，删除阈值: {status['delete_threshold']}")
+        # 显示状态
+        if status['status'] == 'deleted':
+            print(f"  ⚠️ 此技能已低于删除阈值 {DELETE_THRESHOLD}，将被删除")
+        elif status['status'] == 'folded':
+            print(f"  📁 此技能已折叠，低于阈值 {FOLD_THRESHOLD}")
     
     elif cmd == "--reinforce" and len(sys.argv) >= 3:
         name = sys.argv[2]
@@ -260,6 +286,8 @@ def main():
         result = apply_decay(memory)
         print(f"✅ {result['message']}")
         print(f"   更新技能数: {result['skills_updated']}")
+        if result['deleted']:
+            print(f"   已删除: {', '.join(result['deleted'])}")
     
     elif cmd == "--init":
         result = init_skills(memory)
